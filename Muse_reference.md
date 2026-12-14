@@ -1,7 +1,7 @@
 # Muse References — Documentation for the Echo Dot / Muse Build
 
 **Companion to:** `museplan.md` in this repo (the plan; this file is the source list).
-**Repo:** `dsenginr/echo-assistant` (fork of `buddyh/dotdot`)
+**Repo:** `lostech-labs/echo-assistant` (fork of `buddyh/dotdot`)
 **Date verified:** 2026-12-10 – 2026-12-11
 **Scope:** every Muse document, source file, and independent reference needed to complete the build in `museplan.md` — nothing else. Dot / Nura / `dotdot` references are included only where they touch the Muse backend (§11–12). TTS, Rust crates, and other non-Muse tooling are in §13 and are marked as *not* Muse documentation.
 
@@ -410,7 +410,7 @@ All under `echod/` in the `muse` branch of `wobsoriano/hey-muse`:
 
 These are not Muse documentation, but the Muse backend is written against them. Included so the Muse references and the host references are in one place.
 
-| File in `dsenginr/echo-assistant` | Use for |
+| File in `lostech-labs/echo-assistant` | Use for |
 |---|---|
 | `README.md` | What `dotdot` is, install, config, deploy, backends, wake word. Update it when the Muse backend lands. |
 | `config.example.toml` | Documented config template; `AppConfig` uses `#[serde(deny_unknown_fields)]` and a unit test asserts the example parses — update it when adding `[backends.muse]`. |

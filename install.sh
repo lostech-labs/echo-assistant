@@ -1,17 +1,17 @@
 #!/bin/sh
-# POSIX installer for dotdot (https://github.com/dsenginr/echo-assistant)
+# POSIX installer for dotdot (https://github.com/lostech-labs/echo-assistant)
 #
 # Usage:
-#   curl -fsSL https://github.com/dsenginr/echo-assistant/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/lostech-labs/echo-assistant/releases/latest/download/install.sh | sh
 #
 # Environment overrides:
 #   DOTDOT_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 #   DOTDOT_VERSION      Release tag to install, e.g. v0.1.0 (default: latest)
-#   DOTDOT_REPO         GitHub repository (default: dsenginr/echo-assistant)
+#   DOTDOT_REPO         GitHub repository (default: lostech-labs/echo-assistant)
 
 set -eu
 
-REPO="${DOTDOT_REPO:-dsenginr/echo-assistant}"
+REPO="${DOTDOT_REPO:-lostech-labs/echo-assistant}"
 INSTALL_DIR="${DOTDOT_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${DOTDOT_VERSION:-latest}"
 

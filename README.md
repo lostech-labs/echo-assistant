@@ -1,7 +1,7 @@
 # dotdot
 
-[![CI](https://github.com/dsenginr/echo-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/dsenginr/echo-assistant/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/dsenginr/echo-assistant)](https://github.com/dsenginr/echo-assistant/releases/latest)
+[![CI](https://github.com/lostech-labs/echo-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/lostech-labs/echo-assistant/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lostech-labs/echo-assistant)](https://github.com/lostech-labs/echo-assistant/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a standalone **Meta Muse** voice gadget (`dotdot run`) or a low-latency Wi-Fi voice satellite for ChatGPT Dot or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
@@ -94,7 +94,7 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs standalone (`dotdot 
 Download the latest prebuilt release binary (`~/.local/bin/dotdot`):
 
 ```sh
-curl -fsSL https://github.com/dsenginr/echo-assistant/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/lostech-labs/echo-assistant/releases/latest/download/install.sh | sh
 ```
 
 Or build from source (requires Rust 1.88+):

@@ -115,7 +115,7 @@ Never attach `.env`, `.chromium-profile/`, `/var/lib/dotdot/muse/*.json`, raw `D
 
 If you discover a security vulnerability in this repository, please report it privately using **GitHub Security Advisories**:
 
-- <https://github.com/dsenginr/echo-assistant/security/advisories/new>
+- <https://github.com/lostech-labs/echo-assistant/security/advisories/new>
 
 Please do **not** open a public GitHub issue for suspected security vulnerabilities.
 

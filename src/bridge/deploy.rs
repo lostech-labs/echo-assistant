@@ -15,9 +15,9 @@ use crate::muse::state::{IDENTITY_FILE, PAIRING_FILE};
 pub const OPENRC_INITD: &str = include_str!("../../deploy/openrc/dotdot-satellite.initd");
 pub const OPENRC_INITD_STANDALONE: &str = include_str!("../../deploy/openrc/dotdot.initd");
 
-pub const GITHUB_RELEASE_ARCHIVE_URL: &str = "https://github.com/dsenginr/echo-assistant/releases/latest/download/dotdot-linux-aarch64-musl.tar.gz";
+pub const GITHUB_RELEASE_ARCHIVE_URL: &str = "https://github.com/lostech-labs/echo-assistant/releases/latest/download/dotdot-linux-aarch64-musl.tar.gz";
 pub const GITHUB_RELEASE_CHECKSUMS_URL: &str =
-    "https://github.com/dsenginr/echo-assistant/releases/latest/download/SHA256SUMS.txt";
+    "https://github.com/lostech-labs/echo-assistant/releases/latest/download/SHA256SUMS.txt";
 pub const KWS_MODEL_TARBALL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
 
 const LOCAL_MUSL_RELEASE_BIN: &str = "target/aarch64-unknown-linux-musl/release/dotdot";
@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn release_urls_point_at_the_fork() {
         for url in [GITHUB_RELEASE_ARCHIVE_URL, GITHUB_RELEASE_CHECKSUMS_URL] {
-            assert!(url.starts_with("https://github.com/dsenginr/echo-assistant/releases/"));
+            assert!(url.starts_with("https://github.com/lostech-labs/echo-assistant/releases/"));
         }
         assert!(GITHUB_RELEASE_ARCHIVE_URL.ends_with("/dotdot-linux-aarch64-musl.tar.gz"));
         assert!(GITHUB_RELEASE_CHECKSUMS_URL.ends_with("/SHA256SUMS.txt"));

@@ -6,7 +6,7 @@ rust-version = "1.88"
 description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a standalone Muse gadget or Wi-Fi voice satellite for open voice AI stacks"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/dsenginr/echo-assistant"
+repository = "https://github.com/lostech-labs/echo-assistant"
 keywords = ["echo-dot", "postmarketos", "voice-assistant", "pipewire", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
