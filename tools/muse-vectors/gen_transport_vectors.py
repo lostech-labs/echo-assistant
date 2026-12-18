@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-PINNED_COMMIT = "32258a9ad96e25523be1d6b36817df13ce5606a6"
+PINNED_COMMIT = "295ead1f5c793efd6d635f5ded5f2fdfd4230099"
 FIRST_CHUNK_ID = 1000
 HEX_LIMIT = 512  # ciphertexts up to this size are stored whole
 

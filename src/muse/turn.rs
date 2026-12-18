@@ -1,5 +1,5 @@
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): linux/src/musegadget/muse_turn.py
+// commit 295ead1f5c793efd6d635f5ded5f2fdfd4230099): linux/src/musegadget/muse_turn.py
 // and the `_ReplyReader` / `_reply_text` helpers of linux/src/musegadget/service.py.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
@@ -341,33 +341,17 @@ fn update_reply(reply: Reply, name: &str, payload: &Map<String, Value>) -> Resul
         text.push_str(&delta);
         streamed.push_str(&delta);
     }
-    if name == "delta.message_done" || name == "message.assistant" {
-        let completed: Option<String> = match payload.get("display_text").and_then(Value::as_str) {
-            Some(display) => Some(display.to_owned()),
-            None => {
-                let transcript = payload.get("transcript");
-                match transcript.and_then(Value::as_str) {
-                    Some(t) => Some(t.to_owned()),
-                    None => {
-                        let read = transcript
-                            .map(|t| transcript_text(t, Some(&message_id)))
-                            .unwrap_or_default();
-                        if read.is_empty() {
-                            payload
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        } else {
-                            Some(read)
-                        }
-                    }
-                }
-            }
-        };
-        if let Some(completed) = completed {
+    // Once a reply is done, only its row (`message.assistant`, upserted by id)
+    // changes it: a live done event after that is a stale copy. A row not ready
+    // yet can show a draft of a reply under way, never empty or change a done one.
+    if name == "message.assistant" || (name == "delta.message_done" && !done) {
+        let ready = name == "delta.message_done" || display_text_ready(payload);
+        if let Some(completed) = final_text(payload, &message_id)
+            && (ready || (!completed.is_empty() && !done))
+        {
             text = strip_controls(&completed);
         }
-        if name == "delta.message_done" || display_text_ready(payload) {
+        if ready {
             done = true;
         }
     }
@@ -389,39 +373,120 @@ fn display_text_ready(payload: &Map<String, Value>) -> bool {
     payload.get("display_text_ready") != Some(&Value::Bool(false))
 }
 
-/// Read only assistant text content from Muse's structured transcript.
-///
-/// A string is returned as it is. With `message_id`, only the assistant message
-/// with that id counts; the last matching assistant message wins.
-pub fn transcript_text(value: &Value, message_id: Option<&str>) -> String {
-    let Some(object) = value.as_object() else {
-        return value.as_str().map(str::to_owned).unwrap_or_default();
+/// How Muse's canonical transcript rows name the message they hold.
+const CANONICAL_ROW_PREFIX: &str = "assistant-msg-";
+
+/// The id a message is known by, whichever form names it: without the
+/// canonical rows' `assistant-msg-` prefix, which an event's own id may carry
+/// too. `None` if it isn't one (the prefix alone names no message).
+pub fn bare_message_id(message_id: &str) -> Option<&str> {
+    if message_id.is_empty() {
+        return None;
+    }
+    match message_id.strip_prefix(CANONICAL_ROW_PREFIX) {
+        Some("") => None,
+        Some(bare) => Some(bare),
+        None => Some(message_id),
+    }
+}
+
+/// Whether two ids name the same message (bare or `assistant-msg-` form).
+fn same_message(a: &str, b: &str) -> bool {
+    bare_message_id(a).is_some_and(|bare| bare_message_id(b) == Some(bare))
+}
+
+/// A row's reply text: its non-empty text blocks, never commentary.
+fn reply_texts(content: &Value) -> Vec<&str> {
+    let Some(items) = content.as_array() else {
+        return Vec::new();
     };
-    let messages: &[Value] = match object.get("messages") {
-        None => &[],
-        Some(Value::Array(list)) => list,
-        Some(_) => return String::new(),
-    };
-    let last = messages
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-        .rfind(|m| message_id.is_none_or(|id| m.get("id").and_then(Value::as_str) == Some(id)));
-    let Some(last) = last else {
-        return String::new();
-    };
-    let content: &[Value] = match last.get("content") {
-        None => &[],
-        Some(Value::Array(list)) => list,
-        Some(_) => return String::new(),
-    };
-    content
+    items
         .iter()
         .filter_map(Value::as_object)
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .filter(|item| {
+            !item
+                .get("recipient")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("commentary"))
+        })
         .filter_map(|item| item.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn assistant_rows(value: &Value) -> Vec<&Map<String, Value>> {
+    match value.get("messages") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The transcript's text for `message_id`: a transcript string as it is, else
+/// its own row's reply text (`""` for a row with none); `None` when there is no
+/// row of the message it can read (rows without an id never are).
+fn own_transcript_text(value: &Value, message_id: &str) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    let wanted = bare_message_id(message_id)?;
+    let own = assistant_rows(value).into_iter().rfind(|row| {
+        row.get("id")
+            .and_then(Value::as_str)
+            .and_then(bare_message_id)
+            == Some(wanted)
+    })?;
+    let content = own.get("content").filter(|c| c.is_array())?;
+    Some(reply_texts(content).join("\n"))
+}
+
+/// A finished message's public text, or `None` when the event doesn't say.
+///
+/// An empty `display_text` or transcript is Muse emptying the message's public
+/// view on purpose: `""`, never other text in its place. Without
+/// `display_text`, the transcript; `content` only when the transcript has no
+/// row for the message.
+fn final_text(payload: &Map<String, Value>, message_id: &str) -> Option<String> {
+    if let Some(display) = payload.get("display_text").and_then(Value::as_str) {
+        return Some(display.to_owned());
+    }
+    if let Some(text) = payload
+        .get("transcript")
+        .and_then(|t| own_transcript_text(t, message_id))
+    {
+        return Some(text);
+    }
+    payload
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+}
+
+/// Read only assistant reply text from Muse's structured transcript.
+///
+/// A string is returned as it is. With `message_id`, only that message's own
+/// row counts (rows without an id never do), even one with no reply text, so
+/// another message's text is never read in its place; without, the last
+/// assistant row with reply text.
+pub fn transcript_text(value: &Value, message_id: Option<&str>) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Some(id) = message_id {
+        return own_transcript_text(value, id).unwrap_or_default();
+    }
+    assistant_rows(value)
+        .into_iter()
+        .filter_map(|row| row.get("content"))
+        .map(reply_texts)
+        .rfind(|texts| !texts.is_empty())
+        .map(|texts| texts.join("\n"))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -495,12 +560,16 @@ impl ReplayScope {
                 if too_long(value) {
                     return Err(TurnError::OversizedId);
                 }
-                let kind = if key == "task_id" {
-                    IdKind::Task
+                // A message is one id whichever form names it.
+                let id = if key == "task_id" {
+                    (IdKind::Task, value.to_owned())
                 } else {
-                    IdKind::Message
+                    (
+                        IdKind::Message,
+                        bare_message_id(value).unwrap_or(value).to_owned(),
+                    )
                 };
-                result.insert((kind, value.to_owned()));
+                result.insert(id);
             }
         }
         if let Some(value) = event.get("message_id").and_then(Value::as_str)
@@ -509,7 +578,10 @@ impl ReplayScope {
             if too_long(value) {
                 return Err(TurnError::OversizedId);
             }
-            result.insert((IdKind::Message, value.to_owned()));
+            result.insert((
+                IdKind::Message,
+                bare_message_id(value).unwrap_or(value).to_owned(),
+            ));
         }
         Ok(result)
     }
@@ -712,7 +784,9 @@ impl MuseTurn {
     }
 
     fn reply_index(&self, message_id: &str) -> Option<usize> {
-        self.replies.iter().position(|r| r.message_id == message_id)
+        self.replies
+            .iter()
+            .position(|r| same_message(&r.message_id, message_id))
     }
 
     /// Bind the turn to the user message in Muse's acknowledgement; returns the held events.
@@ -1020,20 +1094,32 @@ impl MuseTurn {
             Some(Value::String(id)) => id.as_str(),
             _ => return Ok(Vec::new()),
         };
+        // One identity per message: the live events' bare id and the canonical
+        // rows' `assistant-msg-` form are one message. The reply keeps the id first seen.
+        let Some(identity) = bare_message_id(message_id) else {
+            return Ok(Vec::new());
+        };
         if payload.get("role").and_then(Value::as_str) == Some("user") {
             return Ok(Vec::new());
         }
-        let parent = Parent::of(payload);
+        let mut parent = Parent::of(payload);
         let existing = self.reply_index(message_id);
+        if parent.id().is_some_and(|p| same_message(p, message_id)) {
+            // A piece naming its own message as its parent continues a reply
+            // already taken (or any on the gadget's own chat); otherwise it's
+            // skipped, and the message's later events decide whose it is.
+            if existing.is_none() && !scoped {
+                return Ok(Vec::new());
+            }
+            parent = Parent::None;
+        }
         if parent.is_some() {
-            let known = parent.id().is_some_and(|p| {
-                self.user_ids.contains(p)
-                    || self.reply_index(p).is_some()
-                    || (scoped && p == message_id)
-            });
+            let known = parent
+                .id()
+                .is_some_and(|p| self.user_ids.contains(p) || self.reply_index(p).is_some());
             if !known {
                 if existing.is_none() {
-                    self.ignore(message_id);
+                    self.ignore(identity);
                 }
                 return Ok(Vec::new());
             }
@@ -1041,13 +1127,13 @@ impl MuseTurn {
         let mut reply = match existing {
             Some(index) => self.replies[index].clone(),
             None => {
-                if self.ignored_messages.iter().any(|m| m == message_id)
+                if self.ignored_messages.iter().any(|m| m == identity)
                     || (!parent.is_some()
                         && self
                             .ignore_parentless_until
                             .is_some_and(|until| now < until))
                 {
-                    self.ignore(message_id);
+                    self.ignore(identity);
                     return Ok(Vec::new());
                 }
                 if self.replies.len() >= MAX_MESSAGES {
@@ -1081,7 +1167,7 @@ impl MuseTurn {
         Ok(vec![TurnEvent::Reply(reply)])
     }
 
-    /// Drop every later event of `message_id`, even one that names no parent.
+    /// Drop every later event of the message `message_id` (its bare id), even one that names no parent.
     fn ignore(&mut self, message_id: &str) {
         self.ignored_messages.retain(|m| m != message_id);
         self.ignored_messages.push_back(message_id.to_owned());
@@ -3839,6 +3925,53 @@ mod tests {
 
             assert_eq!(Value::Object(result), step["result"], "{ctx}");
         }
+    }
+
+    /// The SDK's shared reply-text contract (`protocols/test-vectors/reply-text-v1.json`),
+    /// replayed as the SDK's `test_replies_show_the_shared_reply_text_vectors` does.
+    #[test]
+    fn shared_reply_text_vectors() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../tests/vectors/muse/reply_text_v1.json"))
+                .unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 17);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut turn = MuseTurn::new(Some("chat".into()), TurnOptions::default(), at(0.0));
+            turn.acknowledge(&json!({"result": {"message_id": "note"}}), false, at(0.0))
+                .unwrap();
+            for (i, item) in case["events"].as_array().unwrap().iter().enumerate() {
+                let mut event = item.clone();
+                event["type"] = json!("event");
+                turn.feed(&event, at(1.0 + i as f64))
+                    .unwrap_or_else(|e| panic!("{name}: event {i}: {e}"));
+            }
+            let texts: Vec<&str> = turn.replies().iter().map(|r| r.text.as_str()).collect();
+            let expected: Vec<&str> = case["replies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap())
+                .collect();
+            assert_eq!(texts, expected, "{name}");
+            assert!(
+                turn.replies().iter().all(|r| r.done),
+                "{name}: not all done"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs MUSE_SDK_PATH checkout"]
+    fn reply_text_vector_matches_sdk_verbatim() {
+        let sdk = std::env::var("MUSE_SDK_PATH").expect("MUSE_SDK_PATH must be set");
+        let sdk_bytes = std::fs::read(
+            std::path::Path::new(&sdk).join("protocols/test-vectors/reply-text-v1.json"),
+        )
+        .unwrap();
+        let ours = include_bytes!("../../tests/vectors/muse/reply_text_v1.json");
+        assert_eq!(ours.as_slice(), sdk_bytes.as_slice());
     }
 
     #[test]

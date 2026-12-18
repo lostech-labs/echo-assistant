@@ -10,13 +10,16 @@ The microphone stays closed unless a local trigger (Action button or on-device w
 
 ## Pinned SDK commit
 
-All ported code and test vectors are pinned to:
+Test vectors, the fake-VM conformance suite and `MUSE_SDK_COMMIT` are pinned to:
 
 ```
-facebookincubator/muse-gadget-sdk @ 32258a9ad96e25523be1d6b36817df13ce5606a6
+facebookincubator/muse-gadget-sdk @ 295ead1f5c793efd6d635f5ded5f2fdfd4230099
 ```
 
-Ported files carry the header described in `CONTRIBUTING.md`; attribution is in `NOTICE`.
+Each ported file's header (described in `CONTRIBUTING.md`) names the SDK commit
+that file was last synced from; files untouched since the original port still name
+`32258a9ad96e25523be1d6b36817df13ce5606a6`, whose wire formats the vectors above
+show are unchanged. Attribution is in `NOTICE`.
 
 ## Module map
 

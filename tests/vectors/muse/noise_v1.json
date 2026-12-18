@@ -1,5 +1,5 @@
 {
- "sdk_commit": "32258a9ad96e25523be1d6b36817df13ce5606a6",
+ "sdk_commit": "295ead1f5c793efd6d635f5ded5f2fdfd4230099",
  "protocol_name": "Noise_XX_25519_AESGCM_SHA256",
  "note": "Throwaway test keys only; derived from sha256('dotdot-muse-noise-vector/<hs>/<name>'). Plaintext byte i = (i*7+3+salt) & 0xff.",
  "low_order_points": [
