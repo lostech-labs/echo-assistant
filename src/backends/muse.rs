@@ -584,10 +584,15 @@ impl SessionRuntime for LiveMuseRuntime {
             if let Some(stop) = stop {
                 stop.stop();
             }
+            // Room for a token rotation under way to save its pair
+            // (`ROTATION_STOP_WAIT`); without one the service stops at once.
             if let Some(task) = task
-                && tokio::time::timeout(Duration::from_secs(2), task)
-                    .await
-                    .is_err()
+                && tokio::time::timeout(
+                    crate::muse::service::ROTATION_STOP_WAIT + Duration::from_secs(2),
+                    task,
+                )
+                .await
+                .is_err()
             {
                 warn!("Timed out waiting for Muse link service shutdown");
             }

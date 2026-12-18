@@ -18,6 +18,9 @@ command="/usr/bin/taskset"
 command_args="-c ${DOTDOT_CPUS} ${DOTDOT_BIN} run --config ${DOTDOT_CONFIG} --dotenv ${DOTDOT_ENV}"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
+# SIGTERM, then up to 15 s before SIGKILL: shutdown takes at most ~10 s,
+# including the wait for a Muse token rotation in flight to save its pair.
+retry="SIGTERM/15/SIGKILL/5"
 output_log="${DOTDOT_LOG}"
 error_log="${DOTDOT_LOG}"
 

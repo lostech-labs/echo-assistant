@@ -1,5 +1,6 @@
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): linux/src/musegadget/muse_api.py.
+// commit 32258a9ad96e25523be1d6b36817df13ce5606a6; refresh outcomes synced to
+// 295ead1f5c793efd6d635f5ded5f2fdfd4230099): linux/src/musegadget/muse_api.py.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
 
@@ -49,8 +50,42 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const API_VERSION: &str = "1.0.0";
 /// Device access tokens live about 4 hours; rotate at 3 (`TOKEN_REFRESH_AGE_S`).
 pub const TOKEN_REFRESH_AGE: Duration = Duration::from_secs(3 * 3600);
-/// Minimum spacing of refresh attempts (`TOKEN_RETRY_S`).
+/// Minimum spacing of refresh attempts (`TOKEN_RETRY_S`). After a rotation
+/// that may have reached the API with no answer kept ([`may_have_rotated`]),
+/// it holds even a rejected access token's refresh: the server takes a refresh
+/// token one rotation behind, never two.
 pub const TOKEN_RETRY: Duration = Duration::from_secs(300);
+
+/// [`ApiClient::refresh_device_token`]'s status when the request went but no
+/// answer it could use came back (a timeout or a cut connection while waiting,
+/// or a 200 it couldn't read): the API may have rotated the pair. `None` is
+/// for a request that never reached it whole (SDK `muse_api.NO_ANSWER`).
+pub const NO_ANSWER: u16 = 0;
+
+/// Whether a refresh that ended with `status` and no tokens may still have
+/// rotated the pair on the server, so its refresh token may now be one behind
+/// (SDK `muse_api.may_have_rotated`). A request that never reached the API
+/// whole (`None`), a redirect not followed, a 4xx and a 503 (the API says it
+/// didn't use the token) can't have; a missing or unreadable answer
+/// ([`NO_ANSWER`]) and any other 5xx can.
+pub fn may_have_rotated(status: Option<u16>) -> bool {
+    match status {
+        None => false,
+        Some(NO_ANSWER) => true,
+        Some(503) => false,
+        Some(code) => code >= 500,
+    }
+}
+
+/// How one HTTP exchange ended.
+enum Exchange {
+    /// The final response, read whole.
+    Answer(StatusCode, Vec<u8>),
+    /// The request never reached the server whole (it could not connect).
+    NotSent,
+    /// The request went, but no answer could be read (timeout, cut connection).
+    NoAnswer,
+}
 
 /// Unix time of 2026-01-01T00:00:00Z: a clock before it has not been set.
 const CLOCK_SANE_AFTER_UNIX_SECS: u64 = 1_767_225_600;
@@ -463,11 +498,18 @@ impl ApiClient {
             body.insert("sdk_token".into(), Value::String(token.to_string()));
         }
         let body = serde_json::to_vec(&Value::Object(body)).unwrap_or_default();
-        let Some((status, bytes)) = self
-            .exchange(Method::POST, root, REFRESH_PATH, headers, Some(body))
+        // One attempt: a request that may have reached the API is never sent
+        // again here, as each one the server takes rotates the pair.
+        let (status, bytes) = match self
+            .exchange_detailed(Method::POST, root, REFRESH_PATH, headers, Some(body))
             .await
-        else {
-            return (None, None);
+        {
+            Exchange::Answer(status, bytes) => (status, bytes),
+            Exchange::NotSent => return (None, None),
+            Exchange::NoAnswer => {
+                tracing::warn!("token refresh got no answer it could use");
+                return (None, Some(NO_ANSWER));
+            }
         };
         if !status.is_success() {
             if status == StatusCode::UNAUTHORIZED {
@@ -479,7 +521,7 @@ impl ApiClient {
         }
         let Ok(mut data) = serde_json::from_slice::<Value>(&bytes) else {
             tracing::warn!("token refresh failed: undecodable response");
-            return (None, None);
+            return (None, Some(NO_ANSWER));
         };
         if let Some(payload) = data.get("payload").filter(|p| p.is_object()) {
             data = payload.clone();
@@ -499,8 +541,9 @@ impl ApiClient {
                 Some(status.as_u16()),
             ),
             _ => {
+                // A 200 the device can't use: the API may have rotated the pair.
                 tracing::warn!("token refresh response missing tokens");
-                (None, Some(status.as_u16()))
+                (None, Some(NO_ANSWER))
             }
         }
     }
@@ -515,18 +558,37 @@ impl ApiClient {
         headers: HeaderMap,
         body: Option<Vec<u8>>,
     ) -> Option<(StatusCode, Vec<u8>)> {
+        match self
+            .exchange_detailed(method, root, path, headers, body)
+            .await
+        {
+            Exchange::Answer(status, bytes) => Some((status, bytes)),
+            Exchange::NotSent | Exchange::NoAnswer => None,
+        }
+    }
+
+    /// [`ApiClient::exchange`], telling a request that never reached the server
+    /// apart from one that went without a usable answer.
+    async fn exchange_detailed(
+        &self,
+        method: Method,
+        root: &str,
+        path: &str,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Exchange {
         let mut url = match Url::parse(&format!("{root}{path}")) {
             Ok(url) => url,
             Err(_) => {
                 tracing::error!("API root is not a URL");
-                return None;
+                return Exchange::NotSent;
             }
         };
         let scheme_ok =
             url.scheme() == "https" || (self.allow_insecure_http && url.scheme() == "http");
         if !scheme_ok || url.host_str().is_none() || !url.username().is_empty() {
             tracing::error!("API root refused: it must be a plain https:// origin");
-            return None;
+            return Exchange::NotSent;
         }
         let mut followed = 0usize;
         loop {
@@ -541,7 +603,13 @@ impl ApiClient {
                 Ok(response) => response,
                 Err(error) => {
                     log_transport_error(&error);
-                    return None;
+                    // Only a failure to connect proves the server never had
+                    // the request; anything later may have reached it.
+                    return if error.is_connect() || error.is_builder() {
+                        Exchange::NotSent
+                    } else {
+                        Exchange::NoAnswer
+                    };
                 }
             };
             let status = response.status();
@@ -558,10 +626,10 @@ impl ApiClient {
                 }
             }
             return match response.bytes().await {
-                Ok(bytes) => Some((status, bytes.to_vec())),
+                Ok(bytes) => Exchange::Answer(status, bytes.to_vec()),
                 Err(error) => {
                     log_transport_error(&error);
-                    None
+                    Exchange::NoAnswer
                 }
             };
         }
@@ -1164,6 +1232,33 @@ mod tests {
         assert_eq!(c.fetch_vms(ACCESS, &mock.url()).await.0.len(), 1);
     }
 
+    #[test]
+    fn only_an_answer_proving_the_token_unused_rules_out_a_rotation() {
+        // SDK `muse_api.may_have_rotated`.
+        assert!(!may_have_rotated(None));
+        assert!(may_have_rotated(Some(NO_ANSWER)));
+        for status in [200, 301, 307, 400, 401, 403, 404, 429, 499, 503] {
+            assert!(!may_have_rotated(Some(status)), "{status}");
+        }
+        for status in [500, 502, 504, 599] {
+            assert!(may_have_rotated(Some(status)), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_could_not_connect_was_never_sent() {
+        // Nothing listens on this port: the request never reached a server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        assert_eq!(
+            client()
+                .refresh_device_token(REFRESH, "gadget-abcdef", &format!("http://{addr}"), None)
+                .await,
+            (None, None)
+        );
+    }
+
     #[tokio::test]
     async fn a_short_http_body_is_a_retryable_failure() {
         let mock = Mock::start().await;
@@ -1183,7 +1278,8 @@ mod tests {
             client()
                 .refresh_device_token(REFRESH, "gadget-abcdef", &mock.url(), None)
                 .await,
-            (None, None)
+            // The request went: the API may have rotated the pair.
+            (None, Some(NO_ANSWER))
         );
     }
 
@@ -1334,13 +1430,14 @@ mod tests {
         );
         assert_eq!(refresh().await, (Some(new_tokens()), Some(200)));
 
-        // The payload is used instead of the outer object, even if it lacks tokens.
+        // The payload is used instead of the outer object, even if it lacks tokens;
+        // a 200 the device can't use may still have rotated the pair.
         mock.answer(
             REFRESH_PATH,
             200,
             &json!({"access_token": "outer-a", "refresh_token": "outer-r", "payload": {"x": 1}}),
         );
-        assert_eq!(refresh().await, (None, Some(200)));
+        assert_eq!(refresh().await, (None, Some(NO_ANSWER)));
 
         // A payload that isn't an object is ignored.
         mock.answer(
@@ -1370,14 +1467,14 @@ mod tests {
             json!("tokens"),
         ] {
             mock.answer(REFRESH_PATH, 200, &body);
-            assert_eq!(refresh().await, (None, Some(200)), "{body}");
+            assert_eq!(refresh().await, (None, Some(NO_ANSWER)), "{body}");
         }
 
-        // A body that isn't JSON is a transport-style failure.
+        // A body that isn't JSON: the request went, so the pair may have rotated.
         mock.reply(REFRESH_PATH, 200, &[], b"not json".to_vec());
-        assert_eq!(refresh().await, (None, None));
+        assert_eq!(refresh().await, (None, Some(NO_ANSWER)));
         mock.reply(REFRESH_PATH, 200, &[], vec![0xff]);
-        assert_eq!(refresh().await, (None, None));
+        assert_eq!(refresh().await, (None, Some(NO_ANSWER)));
     }
 
     // -- redirects ----------------------------------------------------------
