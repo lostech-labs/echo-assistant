@@ -22,4 +22,4 @@ pub mod turn;
 pub mod voice_call;
 
 /// The `facebookincubator/muse-gadget-sdk` commit this port follows.
-pub const MUSE_SDK_COMMIT: &str = "32258a9ad96e25523be1d6b36817df13ce5606a6";
+pub const MUSE_SDK_COMMIT: &str = "295ead1f5c793efd6d635f5ded5f2fdfd4230099";

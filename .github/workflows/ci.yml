@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: facebookincubator/muse-gadget-sdk
-          ref: 32258a9ad96e25523be1d6b36817df13ce5606a6
+          ref: 295ead1f5c793efd6d635f5ded5f2fdfd4230099
           path: muse-gadget-sdk
 
       - name: Install Rust toolchain
@@ -83,9 +83,10 @@ jobs:
           MUSE_SDK_PATH: ${{ github.workspace }}/muse-gadget-sdk
         run: cargo test --test muse_conformance -- --ignored
 
-      - name: BLE pairing and realtime voice vectors against the SDK checkout
+      - name: BLE pairing, realtime voice and reply-text vectors against the SDK checkout
         env:
           MUSE_SDK_PATH: ${{ github.workspace }}/muse-gadget-sdk
         run: |
           cargo test --lib muse::ble -- --ignored
           cargo test --lib muse::voice_call -- --ignored
+          cargo test --lib muse::turn -- --ignored

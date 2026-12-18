@@ -116,6 +116,9 @@ pub struct StatusReport {
     pub pairing: PairingStatus,
     pub clock_sane: bool,
     pub chat: &'static str,
+    /// The pairing was set aside after Muse refused the token of a rotation
+    /// cut short ([`StateStore::hold_pairing`]), and not replaced since.
+    pub pairing_held: bool,
 }
 
 /// `user@example.com` as `u***@example.com`; a name without `@` keeps its
@@ -177,6 +180,7 @@ pub fn status_report(
         pairing: status,
         clock_sane: clock_is_sane(now),
         chat: chat.as_str(),
+        pairing_held: store.held_pairing().ok().flatten().is_some(),
     })
 }
 
@@ -200,6 +204,14 @@ pub fn render_status(r: &StatusReport) -> String {
     line("node id:", r.node_id.clone());
     line("SDK token:", r.sdk_token.clone());
     match &r.pairing {
+        PairingStatus::NotPaired if r.pairing_held => {
+            line(
+                "paired:",
+                "no. Muse refused the device token after a token rotation was cut short \
+                 (a restart or network drop mid-rotation); pair again (`dotdot muse pair`)."
+                    .into(),
+            );
+        }
         PairingStatus::NotPaired => {
             line(
                 "paired:",

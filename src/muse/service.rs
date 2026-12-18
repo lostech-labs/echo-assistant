@@ -1,6 +1,8 @@
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): linux/src/musegadget/service.py
-// (`Service.run`, `Backoff`, `_maybe_refresh`, `_session`; not its local socket).
+// commit 32258a9ad96e25523be1d6b36817df13ce5606a6; token rotation synced to
+// 295ead1f5c793efd6d635f5ded5f2fdfd4230099): linux/src/musegadget/service.py
+// (`Service.run`, `Backoff`, `_maybe_refresh`, `rotate_tokens`, `_session`;
+// not its local socket).
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
 
@@ -16,6 +18,17 @@
 //! 3. rotates the device tokens when they are [`TOKEN_REFRESH_AGE`] old (a
 //!    failed refresh waits [`TOKEN_RETRY`] before the next try), as a
 //!    compare-and-swap that never overwrites a pairing changed meanwhile;
+//!    The server takes each refresh token once, plus the one just before it, so
+//!    a rotation whose answer is lost costs that slack and two in a row end the
+//!    pairing. So, as in the SDK: the rotation journals the token it presents
+//!    (`.rotation.json`, a hash) before the request goes; runs as a task of its
+//!    own that saves the rotated pair the moment it arrives; is sent once per
+//!    attempt, and one that may have reached the API unanswered
+//!    ([`may_have_rotated`]) goes again only [`TOKEN_RETRY`] later, even after
+//!    the access token is refused; a stop waits at most
+//!    [`ROTATION_STOP_WAIT`] for it; and a `401` for a journalled token unpairs
+//!    but sets the pairing aside (`.pairing.held`) so `dotdot muse status` can
+//!    say why;
 //! 4. lists the leased VMs (`401` forces a refresh and a retry) and picks one;
 //! 5. runs one link session on it ([`Serve`]) and acts on how it ended.
 //!
@@ -49,20 +62,30 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::api::{
-    ApiClient, DeviceTokens, TOKEN_RETRY, Vm, api_root, clock_is_sane, select_vm, server_hosts,
+    ApiClient, DeviceTokens, TOKEN_RETRY, Vm, api_root, clock_is_sane, may_have_rotated, select_vm,
+    server_hosts,
 };
 use super::connection::{ConnectOptions, Endpoint};
 use super::link::{
     CommandHandler, ConnectFailure, DeviceDescription, DeviceError, LinkError, LinkOptions,
     LinkSession, MAX_CONCURRENT_INVOKES, Outcome,
 };
-use super::state::{Identity, Pairing, RotateOutcome, StateStore, sdk_token_hint};
+use super::state::{
+    BeginRotation, Identity, Pairing, RotateOutcome, StateStore, sdk_token_hint, token_hash,
+};
 
 /// Poll interval while not paired, or paired with an unusable record.
 pub const UNPAIRED_POLL: Duration = Duration::from_secs(30);
+/// How long a stop waits for a token rotation under way to save its pair
+/// (SDK `ROTATION_STOP_WAIT_S`, 8 s there). Shorter here so it fits inside
+/// dotdot's own shutdown chain (the Muse backend's wait for this service, then
+/// `dotdot run`'s 10 s grace); past it the service stops anyway, with the saved
+/// pairing whole and the rotation journalled.
+pub const ROTATION_STOP_WAIT: Duration = Duration::from_secs(6);
 /// Poll interval while the system clock is not set.
 pub const CLOCK_POLL: Duration = Duration::from_secs(5);
 /// The first reconnect delay (`BACKOFF_BASE_S`).
@@ -509,11 +532,113 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("a state store task does not panic")
 }
 
+/// How a device token rotation ([`rotate_tokens`]) ended (SDK `Rotation`).
+#[derive(Debug)]
+enum Rotation {
+    /// The rotated pair is saved.
+    Saved(Box<Pairing>),
+    /// The API refused the refresh token (401), and no earlier rotation of it
+    /// was cut short: the pairing was revoked.
+    Refused,
+    /// Refused after a rotation of that token was cut short or unanswered.
+    RefusedAfterCut,
+    /// The API never used the token: it can go again.
+    NotUsed,
+    /// The API may have rotated the pair with no answer kept: the token goes
+    /// again only [`TOKEN_RETRY`] later.
+    Unanswered,
+    /// The pairing was removed or replaced meanwhile: nothing was saved.
+    Replaced,
+}
+
+/// Rotate `pairing`'s device tokens (SDK `rotate_tokens`): journal the
+/// rotation, send the one refresh request, and save the rotated pair the
+/// moment it arrives. Spawned as a task of its own, so whatever awaits it (a
+/// stopping or cancelled service) can't drop a pair the API already issued.
+async fn rotate_tokens<A: Account>(
+    account: Arc<A>,
+    store: StateStore,
+    pairing: Pairing,
+    node_id: String,
+    root: String,
+    sdk_token: Option<String>,
+    clock: WallClock,
+) -> Rotation {
+    let begin = {
+        let (store, pairing) = (store.clone(), pairing.clone());
+        blocking(move || store.begin_rotation(&pairing)).await
+    };
+    let cut_before = match begin {
+        Ok(BeginRotation::Started { cut_before }) => cut_before,
+        Ok(BeginRotation::PairingChanged) => return Rotation::Replaced,
+        Err(e) => {
+            tracing::warn!(error = %e, "token rotation not started: its journal can't be saved");
+            return Rotation::NotUsed;
+        }
+    };
+    let (tokens, status) = account
+        .refresh_device_token(
+            &pairing.refresh_token,
+            &node_id,
+            &root,
+            sdk_token.as_deref(),
+        )
+        .await;
+    if let Some(tokens) = tokens {
+        let now = clock();
+        let saved = {
+            let (store, expected) = (store.clone(), pairing.clone());
+            blocking(move || {
+                store.rotate_tokens(&expected, &tokens.access_token, &tokens.refresh_token, now)
+            })
+            .await
+        };
+        return match saved {
+            Ok(RotateOutcome::Rotated(rotated)) => {
+                tracing::info!("device token rotated");
+                Rotation::Saved(rotated)
+            }
+            Ok(RotateOutcome::PairingChanged) => {
+                tracing::warn!(
+                    "pairing changed while its token rotated; not saving the rotated one"
+                );
+                Rotation::Replaced
+            }
+            Err(e) => {
+                // The journal stays: the token this pairing still has may now be one behind.
+                tracing::error!(
+                    error = %e,
+                    "rotated device token not saved; the saved pair is the one before"
+                );
+                Rotation::Unanswered
+            }
+        };
+    }
+    if status == Some(401) {
+        return if cut_before {
+            Rotation::RefusedAfterCut
+        } else {
+            Rotation::Refused
+        };
+    }
+    if may_have_rotated(status) {
+        tracing::warn!(
+            "token rotation had no answer the device could keep; its token goes again later"
+        );
+        return Rotation::Unanswered;
+    }
+    if !cut_before {
+        // Only this attempt journalled it, and it provably didn't use the token.
+        let _ = blocking(move || store.end_rotation(&pairing)).await;
+    }
+    Rotation::NotUsed
+}
+
 /// Keeps one device linked to Muse. See the module documentation.
 pub struct Service<A: Account, S: Serve> {
     config: ServiceConfig,
     identity: Identity,
-    account: A,
+    account: Arc<A>,
     serve: S,
     slots: Arc<Semaphore>,
     wall_clock: WallClock,
@@ -521,11 +646,15 @@ pub struct Service<A: Account, S: Serve> {
     stop_handle: StopHandle,
     stop: Stop,
     last_refresh_attempt: Mutex<Option<Instant>>,
+    /// The refresh token ([`token_hash`]) of the last rotation that may have
+    /// reached the API unanswered, and when: it goes again only
+    /// [`TOKEN_RETRY`] later, even for a rejected access token.
+    unanswered: Mutex<Option<(String, Instant)>>,
     sdk_token_warned: AtomicBool,
     clock_warnings: AtomicUsize,
 }
 
-impl<A: Account, S: Serve> Service<A, S> {
+impl<A: Account + 'static, S: Serve> Service<A, S> {
     /// `identity` is the device's stored identity ([`StateStore::identity`]).
     pub fn new(
         config: ServiceConfig,
@@ -537,7 +666,7 @@ impl<A: Account, S: Serve> Service<A, S> {
         let service = Self {
             config,
             identity,
-            account,
+            account: Arc::new(account),
             serve,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_INVOKES)),
             wall_clock: Arc::new(SystemTime::now),
@@ -545,6 +674,7 @@ impl<A: Account, S: Serve> Service<A, S> {
             stop_handle,
             stop,
             last_refresh_attempt: Mutex::new(None),
+            unanswered: Mutex::new(None),
             sdk_token_warned: AtomicBool::new(false),
             clock_warnings: AtomicUsize::new(0),
         };
@@ -678,54 +808,102 @@ impl<A: Account, S: Serve> Service<A, S> {
             }
             *last = Some(Instant::now());
         }
-        let (tokens, status) = self
-            .account
-            .refresh_device_token(
-                &pairing.refresh_token,
-                node_id,
-                &self.root(pairing),
-                self.config.sdk_token.as_deref(),
-            )
-            .await;
-        if let Some(tokens) = tokens {
-            let store = self.config.state.clone();
-            let expected = pairing.clone();
-            let now = self.now();
-            let saved = blocking(move || {
-                store.rotate_tokens(&expected, &tokens.access_token, &tokens.refresh_token, now)
-            })
-            .await;
-            return match saved {
-                Ok(RotateOutcome::Rotated(rotated)) => {
-                    tracing::info!("device token rotated");
-                    Refresh::Ready(rotated)
-                }
-                Ok(RotateOutcome::PairingChanged) => {
-                    tracing::warn!(
-                        "pairing changed while its token rotated; not saving the rotated one"
-                    );
-                    Refresh::Changed
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "could not save the rotated device token");
-                    if force {
-                        Refresh::Failed
-                    } else {
-                        Refresh::Ready(Box::new(pairing.clone()))
+        {
+            let unanswered = self.unanswered.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((hash, at)) = unanswered.as_ref()
+                && *hash == token_hash(&pairing.refresh_token)
+                && at.elapsed() < TOKEN_RETRY
+            {
+                // Sent again now, a rotation the API took but whose answer was
+                // lost would use the last token one behind it allows.
+                return if force {
+                    Refresh::Failed
+                } else {
+                    Refresh::Ready(Box::new(pairing.clone()))
+                };
+            }
+        }
+        let rotation = tokio::spawn(rotate_tokens(
+            Arc::clone(&self.account),
+            self.config.state.clone(),
+            pairing.clone(),
+            node_id.to_owned(),
+            self.root(pairing),
+            self.config.sdk_token.clone(),
+            Arc::clone(&self.wall_clock),
+        ));
+        let Some(outcome) = self.await_rotation(rotation).await else {
+            // Stopping, past the wait: the saved pair is whole.
+            return Refresh::Failed;
+        };
+        let unchanged = |p: &Pairing| {
+            if force {
+                Refresh::Failed
+            } else {
+                Refresh::Ready(Box::new(p.clone()))
+            }
+        };
+        match outcome {
+            Rotation::Saved(rotated) => {
+                *self.unanswered.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                Refresh::Ready(rotated)
+            }
+            Rotation::Unanswered => {
+                *self.unanswered.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((token_hash(&pairing.refresh_token), Instant::now()));
+                unchanged(pairing)
+            }
+            Rotation::RefusedAfterCut => {
+                let store = self.config.state.clone();
+                let held = pairing.clone();
+                match blocking(move || store.hold_pairing(&held)).await {
+                    Ok(true) => tracing::error!(
+                        "the Muse refused the device token after a token rotation was cut short; \
+                         the pairing is set aside: pair again (`dotdot muse pair`)"
+                    ),
+                    Ok(false) => {
+                        tracing::warn!("paired again meanwhile: the new pairing and its state stay")
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not set the refused pairing aside");
+                        self.forget_owner_of(pairing).await;
                     }
                 }
-            };
+                Refresh::Revoked
+            }
+            Rotation::Refused => {
+                self.forget_owner_of(pairing).await;
+                tracing::error!("pairing revoked; pair the device again");
+                Refresh::Revoked
+            }
+            Rotation::Replaced => Refresh::Changed,
+            // Not used: keep using the current token while it still works.
+            Rotation::NotUsed => unchanged(pairing),
         }
-        if status == Some(401) {
-            self.forget_owner_of(pairing).await;
-            tracing::error!("pairing revoked; pair the device again");
-            return Refresh::Revoked;
+    }
+
+    /// The rotation's result (SDK `_await_rotation`). Once the service stops it
+    /// waits at most [`ROTATION_STOP_WAIT`] more, then gives up: `None`. The
+    /// rotation saves its own pair either way, so stopping can't lose one that
+    /// arrives in time, and never waits longer.
+    async fn await_rotation(&self, mut rotation: JoinHandle<Rotation>) -> Option<Rotation> {
+        let mut stop = self.stop.clone();
+        tokio::select! {
+            result = &mut rotation => return result.ok(),
+            () = stop.stopped() => {}
         }
-        // Transient failure: keep using the current token while it still works.
-        if force {
-            Refresh::Failed
-        } else {
-            Refresh::Ready(Box::new(pairing.clone()))
+        tracing::info!(
+            "stopping: waiting up to {} s for the token rotation under way",
+            ROTATION_STOP_WAIT.as_secs()
+        );
+        match tokio::time::timeout(ROTATION_STOP_WAIT, &mut rotation).await {
+            Ok(result) => result.ok(),
+            Err(_) => {
+                tracing::warn!(
+                    "stopped with the token rotation still under way; the saved pair is the one before it"
+                );
+                None
+            }
         }
     }
 
@@ -786,7 +964,12 @@ impl<A: Account, S: Serve> Service<A, S> {
             }
 
             let node_id = identity.node_id();
-            let pairing = match self.maybe_refresh(&pairing, &node_id, false).await {
+            let refreshed = self.maybe_refresh(&pairing, &node_id, false).await;
+            if stop.is_stopped() {
+                // A rotation under way had its bounded wait.
+                return Ok(Outcome::Stopped);
+            }
+            let pairing = match refreshed {
                 Refresh::Ready(pairing) => *pairing,
                 Refresh::Changed | Refresh::Revoked => continue,
                 Refresh::Failed => {
@@ -802,7 +985,11 @@ impl<A: Account, S: Serve> Service<A, S> {
                 .await;
             if status == Some(401) {
                 tracing::warn!("device token rejected by the API; refreshing");
-                match self.maybe_refresh(&pairing, &node_id, true).await {
+                let refreshed = self.maybe_refresh(&pairing, &node_id, true).await;
+                if stop.is_stopped() {
+                    return Ok(Outcome::Stopped);
+                }
+                match refreshed {
                     Refresh::Failed => pause!(TOKEN_RETRY),
                     Refresh::Ready(_) => {
                         if token_rejected {
@@ -917,7 +1104,7 @@ impl<A: Account, S: Serve> Service<A, S> {
     }
 }
 
-impl<A: Account, H: CommandHandler> Service<A, LinkServe<H>> {
+impl<A: Account + 'static, H: CommandHandler> Service<A, LinkServe<H>> {
     /// Watch the currently registered [`LinkSession`] (`None` while unpaired,
     /// connecting, or reconnecting).
     pub fn active_session(&self) -> watch::Receiver<Option<LinkSession>> {
@@ -961,7 +1148,8 @@ impl CommandHandler for NoCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::muse::state::{DOT_FILE, IDENTITY_FILE, PAIRING_FILE};
+    use crate::muse::api::NO_ANSWER;
+    use crate::muse::state::{DOT_FILE, IDENTITY_FILE, PAIRING_FILE, ROTATION_FILE};
     use std::collections::VecDeque;
     use std::time::UNIX_EPOCH;
 
@@ -1032,6 +1220,8 @@ mod tests {
         log: Mutex<AccountLog>,
         stop: Mutex<Option<StopHandle>>,
         on_refresh: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// How long each refresh takes to answer (a slow network).
+        refresh_delay: Duration,
         stop_when_drained: bool,
     }
 
@@ -1044,6 +1234,7 @@ mod tests {
                 log: Mutex::new(AccountLog::default()),
                 stop: Mutex::new(None),
                 on_refresh: Mutex::new(None),
+                refresh_delay: Duration::ZERO,
                 stop_when_drained: false,
             }
         }
@@ -1102,6 +1293,9 @@ mod tests {
             ));
             if let Some(hook) = self.on_refresh.lock().unwrap().as_ref() {
                 hook();
+            }
+            if !self.refresh_delay.is_zero() {
+                tokio::time::sleep(self.refresh_delay).await;
             }
             self.refreshes
                 .lock()
@@ -1633,6 +1827,160 @@ mod tests {
         r.run().await;
         assert!(r.paired().is_some());
         assert_eq!(r.sleeps(), secs(&[300]));
+    }
+
+    // ----- interrupted token rotations (SDK 054414a) ---------------------------------
+
+    fn journal(r: &Rig) -> bool {
+        r.env.store.dir().join(ROTATION_FILE).exists()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_rotation_keeps_its_journal_and_is_not_resent_within_300s() {
+        // The refresh went but its answer was lost; then the old access token
+        // is refused. Sending the same refresh token again at once could use
+        // the server's last slack, so the forced refresh waits instead.
+        let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+        let account = FakeAccount::new()
+            .refresh(vec![(None, Some(NO_ANSWER))])
+            .fetch(vec![(vec![], Some(401))]);
+        let r = rig(
+            Env::new(Some(old.clone())),
+            account,
+            FakeServe::new(&[]),
+            None,
+        );
+        let stop = r.service.stop_handle();
+        r.on_sleep(move |_| stop.stop());
+        r.run().await;
+        assert_eq!(r.account.refresh_count(), 1);
+        assert_eq!(r.paired().unwrap(), old);
+        assert!(journal(&r));
+        assert_eq!(r.sleeps(), secs(&[300]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_5xx_rotation_may_have_used_the_token_but_a_503_did_not() {
+        for (status, kept) in [(502, true), (503, false)] {
+            let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+            let account = FakeAccount::new().refresh(vec![(None, Some(status))]);
+            let r = rig(Env::new(Some(old)), account, FakeServe::new(&[]), None);
+            let stop = r.service.stop_handle();
+            r.on_sleep(move |_| stop.stop());
+            r.run().await;
+            assert_eq!(journal(&r), kept, "{status}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_never_reached_the_api_closes_its_journal() {
+        let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+        let account = FakeAccount::new().refresh(vec![(None, None)]);
+        let r = rig(
+            Env::new(Some(old.clone())),
+            account,
+            FakeServe::new(&[]),
+            None,
+        );
+        let stop = r.service.stop_handle();
+        r.on_sleep(move |_| stop.stop());
+        r.run().await;
+        assert_eq!(r.paired().unwrap(), old);
+        assert!(!journal(&r));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_rotation_closes_the_journal_of_an_earlier_cut_one() {
+        let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+        let env = Env::new(Some(old.clone()));
+        // An earlier rotation of refresh-1 was cut short.
+        env.store.begin_rotation(&old).unwrap();
+        let account = FakeAccount::new().refresh(vec![(Some(tokens("a")), Some(200))]);
+        let r = rig(env, account, FakeServe::new(&[]), None);
+        r.run().await;
+        assert_eq!(r.paired().unwrap().refresh_token, "newr-a");
+        assert!(!journal(&r));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_after_a_cut_rotation_sets_the_pairing_aside() {
+        let env = Env::new(Some(fresh_pairing()));
+        env.store.dot_state().unwrap(); // the owner's chat
+        env.store.begin_rotation(&fresh_pairing()).unwrap();
+        let account = FakeAccount::new()
+            .fetch(vec![(vec![], Some(401))])
+            .refresh(vec![(None, Some(401))]);
+        let r = rig(env, account, FakeServe::new(&[]), None);
+        let stop = r.service.stop_handle();
+        r.on_sleep(move |_| stop.stop());
+        r.run().await;
+        assert!(r.paired().is_none());
+        assert!(r.env.store.load_dot_state().unwrap().is_none());
+        assert!(!journal(&r));
+        let held = r.env.store.held_pairing().unwrap().expect("held note");
+        assert_eq!(held["node_id"], "gadget-abcdef");
+        assert!(held.get("refresh_token").is_none() && held.get("access_token").is_none());
+        assert!(r.env.store.dir().join(IDENTITY_FILE).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plain_refusal_is_a_revocation_with_no_held_note() {
+        let account = FakeAccount::new()
+            .fetch(vec![(vec![], Some(401))])
+            .refresh(vec![(None, Some(401))]);
+        let r = rig(
+            Env::new(Some(fresh_pairing())),
+            account,
+            FakeServe::new(&[]),
+            None,
+        );
+        let stop = r.service.stop_handle();
+        r.on_sleep(move |_| stop.stop());
+        r.run().await;
+        assert!(r.paired().is_none());
+        assert!(r.env.store.held_pairing().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_a_rotation_under_way_to_save_its_pair() {
+        let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+        let mut account = FakeAccount::new().refresh(vec![(Some(tokens("a")), Some(200))]);
+        account.refresh_delay = Duration::from_secs(3);
+        let r = rig(Env::new(Some(old)), account, FakeServe::new(&[]), None);
+        let stop = r.service.stop_handle();
+        *r.account.on_refresh.lock().unwrap() = Some(Box::new(move || stop.stop()));
+        let started = Instant::now();
+        assert_eq!(r.run().await, Outcome::Stopped);
+        // The pair the API issued while stopping is saved, not lost.
+        assert_eq!(r.paired().unwrap().refresh_token, "newr-a");
+        assert!(!journal(&r));
+        assert!(started.elapsed() < ROTATION_STOP_WAIT);
+        assert_eq!(r.account.fetch_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_gives_up_on_a_slow_rotation_after_the_bounded_wait() {
+        let old = pairing_at(NOW - 4 * HOUR, "access-1", "refresh-1");
+        let mut account = FakeAccount::new().refresh(vec![(Some(tokens("a")), Some(200))]);
+        account.refresh_delay = Duration::from_secs(60);
+        let r = rig(
+            Env::new(Some(old.clone())),
+            account,
+            FakeServe::new(&[]),
+            None,
+        );
+        let stop = r.service.stop_handle();
+        *r.account.on_refresh.lock().unwrap() = Some(Box::new(move || stop.stop()));
+        let started = Instant::now();
+        assert_eq!(r.run().await, Outcome::Stopped);
+        let waited = started.elapsed();
+        assert!(
+            waited >= ROTATION_STOP_WAIT && waited < ROTATION_STOP_WAIT + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        // Stopped with the saved pair whole and the rotation journalled.
+        assert_eq!(r.paired().unwrap(), old);
+        assert!(journal(&r));
     }
 
     // ----- outcomes ----------------------------------------------------------------------

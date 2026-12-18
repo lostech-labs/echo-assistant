@@ -137,11 +137,11 @@ The Muse backend adds only pure-Rust crates so `aarch64-unknown-linux-musl` cros
 Keep `Cargo.lock` up to date whenever `Cargo.toml` changes: both CI (`ci.yml`) and tagged release builds (`release.yml`) pass `--locked`.
 
 ### Vector Reproducibility & Fake VM Conformance (`muse-conformance` CI job)
-In addition to `Format, Clippy & Test`, `.github/workflows/ci.yml` runs `muse-conformance` against a checkout of `facebookincubator/muse-gadget-sdk` pinned to commit `32258a9ad96e25523be1d6b36817df13ce5606a6`:
+In addition to `Format, Clippy & Test`, `.github/workflows/ci.yml` runs `muse-conformance` against a checkout of `facebookincubator/muse-gadget-sdk` pinned to commit `295ead1f5c793efd6d635f5ded5f2fdfd4230099`:
 
 1. **Vector reproducibility:** Regenerates every `tools/muse-vectors/gen_*.py` into a temporary directory and asserts byte-for-byte equality with `tests/vectors/muse/*_v1.json`.
 2. **Fake VM conformance:** Runs `cargo test --test muse_conformance -- --ignored` against `tools/muse-fakevm/fakevm.py` (the SDK's own Noise responder, framing, and envelope code behind a real `websockets` server).
-3. **Verbatim SDK vectors:** Runs `cargo test --lib muse::ble -- --ignored` and `cargo test --lib muse::voice_call -- --ignored` to verify `tests/vectors/muse/link_pairing_v5.json` and `tests/vectors/muse/realtime_voice.json` match the SDK checkout verbatim.
+3. **Verbatim SDK vectors:** Runs `cargo test --lib muse::ble -- --ignored`, `cargo test --lib muse::voice_call -- --ignored` and `cargo test --lib muse::turn -- --ignored` to verify `tests/vectors/muse/link_pairing_v5.json`, `tests/vectors/muse/realtime_voice.json` and `tests/vectors/muse/reply_text_v1.json` match the SDK checkout verbatim.
 
 See [`docs/MUSE.md`](docs/MUSE.md#regenerating-vectors) for local commands.
 
@@ -155,7 +155,7 @@ Every ported file must start with this header (fill in the SDK path):
 
 ```rust
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): <sdk path>.
+// commit 295ead1f5c793efd6d635f5ded5f2fdfd4230099): <sdk path>.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
 ```

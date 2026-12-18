@@ -1,5 +1,7 @@
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): linux/src/musegadget/identity.py.
+// commit 32258a9ad96e25523be1d6b36817df13ce5606a6; rotation journal synced to
+// 295ead1f5c793efd6d635f5ded5f2fdfd4230099): linux/src/musegadget/identity.py
+// and linux/src/musegadget/config.py.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
 
@@ -21,6 +23,12 @@
 //!   names, so a pairing made by Meta's own `musegadget pair` can be copied in.
 //! * `dot.json`: new to dotdot; the dedicated Muse chat id.
 //! * `.owner.lock`: the advisory lock ordering writers of `pairing.json`.
+//! * `.rotation.json`: the token rotation's journal: which refresh token a
+//!   rotation presented (a hash, never the token), saved before its request
+//!   goes and removed once the rotated pair is saved.
+//! * `.pairing.held`: the device's id alone, set aside when the Muse API
+//!   refused the refresh token of a rotation cut short; a new pairing or an
+//!   unpair removes it.
 //!
 //! Adaptations from the SDK, deliberately: the state directory carries no
 //! "owned" marker and unpairing never sweeps unknown files (dotdot owns its
@@ -47,6 +55,10 @@ pub const IDENTITY_FILE: &str = "identity.json";
 pub const PAIRING_FILE: &str = "pairing.json";
 pub const DOT_FILE: &str = "dot.json";
 pub const OWNER_LOCK_FILE: &str = ".owner.lock";
+/// The token rotation's journal (SDK `ROTATION_FILE`).
+pub const ROTATION_FILE: &str = ".rotation.json";
+/// A pairing set aside after a refused, cut-short rotation (SDK `HELD_PAIRING_FILE`).
+pub const HELD_PAIRING_FILE: &str = ".pairing.held";
 
 pub const NODE_ID_PREFIX: &str = "gadget-";
 pub const BLE_NAME_PREFIX: &str = "MuseGadget";
@@ -183,6 +195,16 @@ pub fn sdk_token_fingerprint(token: Option<&str>) -> String {
 /// absent (a token that isn't text is "lacks device tokens", a host that isn't
 /// text is the default), and [`Pairing::problem`] says whether the record is
 /// usable. `Debug` redacts every credential.
+/// What names a token in the device's own records: a SHA-256 prefix (32 hex
+/// characters), never any of its characters (SDK `config.token_hash`).
+pub fn token_hash(token: &str) -> String {
+    if token.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(token.as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Pairing {
     pub access_token: String,
@@ -500,6 +522,17 @@ pub enum RotateOutcome {
     PairingChanged,
 }
 
+/// What [`StateStore::begin_rotation`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeginRotation {
+    /// The journal names this pairing's refresh token. `cut_before`: it did
+    /// already, so an earlier rotation of the same token was cut short or went
+    /// unanswered.
+    Started { cut_before: bool },
+    /// `pairing.json` is no longer the pairing to rotate: nothing was written.
+    PairingChanged,
+}
+
 /// The state directory and everything stored in it.
 ///
 /// Methods block on file I/O and (for the locked ones) on the owner lock; call
@@ -670,6 +703,7 @@ impl StateStore {
         {
             self.delete_json(DOT_FILE)?;
         }
+        self.drop_rotation_records()?;
         self.save_json(PAIRING_FILE, &pairing.to_map())
     }
 
@@ -695,14 +729,108 @@ impl StateStore {
         rotated.refresh_token = refresh_token.to_string();
         let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         rotated.access_token_saved_at = Some(Value::from(secs));
+        // A failed save leaves the journal: the saved token may now be one behind.
         self.save_json(PAIRING_FILE, &rotated.to_map())?;
+        self.end_rotation_locked();
         Ok(RotateOutcome::Rotated(Box::new(rotated)))
+    }
+
+    /// Journal a token rotation of `pairing` before its request goes
+    /// (SDK `config.begin_rotation`), under the owner lock: saved and synced,
+    /// so a stop, crash or power cut before the rotated pair is saved leaves
+    /// it. An error means it could not be saved: a rotation that can't
+    /// journal couldn't save its pair either, so it must not start.
+    pub fn begin_rotation(&self, pairing: &Pairing) -> Result<BeginRotation> {
+        let _lock = self.lock_owner()?;
+        if self.load_pairing()?.as_ref() != Some(pairing) {
+            return Ok(BeginRotation::PairingChanged);
+        }
+        let cut_before = self.rotation_journaled(pairing);
+        if !cut_before {
+            let mut record = Map::new();
+            record.insert(
+                "refresh_token_hash".into(),
+                token_hash(&pairing.refresh_token).into(),
+            );
+            record.insert("started_at".into(), unix_now().into());
+            self.save_json(ROTATION_FILE, &record)?;
+        }
+        Ok(BeginRotation::Started { cut_before })
+    }
+
+    /// Whether a rotation that presented this pairing's refresh token was cut
+    /// short or had no answer: the journal names that token. One that can't be
+    /// read names none.
+    pub fn rotation_journaled(&self, pairing: &Pairing) -> bool {
+        let Ok(Some(record)) = self.load_json(ROTATION_FILE) else {
+            return false;
+        };
+        !pairing.refresh_token.is_empty()
+            && record.get("refresh_token_hash").and_then(Value::as_str)
+                == Some(token_hash(&pairing.refresh_token).as_str())
+    }
+
+    /// Close the journal for `pairing` when its rotation provably never used
+    /// the token (the request never reached the API, or the API said it didn't
+    /// use it), unless the device was paired again meanwhile.
+    pub fn end_rotation(&self, pairing: &Pairing) -> Result<()> {
+        let _lock = self.lock_owner()?;
+        if self.load_pairing()?.as_ref() == Some(pairing) {
+            self.end_rotation_locked();
+        }
+        Ok(())
+    }
+
+    /// A journal left by a failed delete names a token no pairing has any
+    /// more, so it is harmless.
+    fn end_rotation_locked(&self) {
+        let _ = self.delete_json(ROTATION_FILE);
+    }
+
+    /// The rotation's journal and a held pairing, the last owner's.
+    fn drop_rotation_records(&self) -> Result<()> {
+        self.delete_json(ROTATION_FILE)?;
+        self.delete_json(HELD_PAIRING_FILE)
+    }
+
+    /// Unpair after the Muse API refused the refresh token of a rotation cut
+    /// short ([`StateStore::rotation_journaled`]); SDK `config.hold_pairing`.
+    /// As [`StateStore::forget_owner_of`] does, the device ends up unpaired,
+    /// but the pairing is set aside as the device's id alone
+    /// ([`HELD_PAIRING_FILE`]) so it can be told from a revocation. A note
+    /// that can't be written doesn't stop the unpair. `false`, with nothing
+    /// changed, when the device was paired again meanwhile.
+    pub fn hold_pairing(&self, pairing: &Pairing) -> Result<bool> {
+        if !self.dir.is_dir() {
+            return Ok(true);
+        }
+        let _lock = self.lock_owner()?;
+        if self.load_pairing()?.as_ref() != Some(pairing) {
+            return Ok(false);
+        }
+        let mut held = Map::new();
+        if let Some(node_id) = &pairing.node_id {
+            held.insert("node_id".into(), node_id.clone().into());
+        }
+        held.insert("held_at".into(), unix_now().into());
+        let _ = self.save_json(HELD_PAIRING_FILE, &held);
+        self.delete_json(DOT_FILE)?;
+        self.delete_json(ROTATION_FILE)?;
+        self.delete_json(PAIRING_FILE)?;
+        Ok(true)
+    }
+
+    /// The record [`StateStore::hold_pairing`] set aside, while the device
+    /// hasn't been paired again or unpaired since.
+    pub fn held_pairing(&self) -> Result<Option<Map<String, Value>>> {
+        self.load_json(HELD_PAIRING_FILE)
     }
 
     /// Unpair: delete `pairing.json`, keep `identity.json` (and `dot.json`; see
     /// [`StateStore::forget_owner_of`] for the account-change case).
     pub fn forget_pairing(&self) -> Result<()> {
         let _lock = self.lock_owner()?;
+        self.drop_rotation_records()?;
         self.delete_json(PAIRING_FILE)
     }
 
@@ -720,6 +848,7 @@ impl StateStore {
             return Ok(false);
         }
         self.delete_json(DOT_FILE)?;
+        self.drop_rotation_records()?;
         self.delete_json(PAIRING_FILE)?;
         Ok(true)
     }
@@ -822,6 +951,60 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::new(dir.path().join("muse"));
         (dir, store)
+    }
+
+    #[test]
+    fn the_rotation_journal_names_a_token_by_hash_and_new_pairings_drop_it() {
+        let (_dir, store) = store();
+        let pairing = Pairing::new("access-1", "refresh-secret", "gadget-abcdef");
+        store.save_pairing(&pairing).unwrap();
+        assert!(!store.rotation_journaled(&pairing));
+        assert_eq!(
+            store.begin_rotation(&pairing).unwrap(),
+            BeginRotation::Started { cut_before: false }
+        );
+        let raw = fs::read_to_string(store.dir().join(ROTATION_FILE)).unwrap();
+        assert!(!raw.contains("refresh-secret"), "{raw}");
+        assert!(store.rotation_journaled(&pairing));
+        // A second rotation of the same token knows the first was cut short.
+        assert_eq!(
+            store.begin_rotation(&pairing).unwrap(),
+            BeginRotation::Started { cut_before: true }
+        );
+        // Another pairing never matches it, and saving one drops it.
+        let other = Pairing::new("access-2", "refresh-other", "gadget-abcdef");
+        assert!(!store.rotation_journaled(&other));
+        store.save_pairing(&other).unwrap();
+        assert!(!store.dir().join(ROTATION_FILE).exists());
+        assert_eq!(
+            store.begin_rotation(&pairing).unwrap(),
+            BeginRotation::PairingChanged
+        );
+    }
+
+    #[test]
+    fn a_held_pairing_keeps_only_the_node_id_until_paired_again_or_unpaired() {
+        let (_dir, store) = store();
+        let pairing = Pairing::new("access-1", "refresh-1", "gadget-abcdef");
+        store.save_pairing(&pairing).unwrap();
+        store.begin_rotation(&pairing).unwrap();
+        assert!(store.hold_pairing(&pairing).unwrap());
+        assert!(store.load_pairing().unwrap().is_none());
+        assert!(!store.dir().join(ROTATION_FILE).exists());
+        let held = store.held_pairing().unwrap().unwrap();
+        assert_eq!(held["node_id"], "gadget-abcdef");
+        assert!(
+            !fs::read_to_string(store.dir().join(HELD_PAIRING_FILE))
+                .unwrap()
+                .contains("refresh-1")
+        );
+        // Holding a pairing that is no longer the saved one changes nothing.
+        assert!(!store.hold_pairing(&pairing).unwrap());
+        store.save_pairing(&pairing).unwrap();
+        assert!(store.held_pairing().unwrap().is_none());
+        store.begin_rotation(&pairing).unwrap();
+        store.forget_pairing().unwrap();
+        assert!(!store.dir().join(ROTATION_FILE).exists());
     }
 
     fn mode(path: &Path) -> u32 {

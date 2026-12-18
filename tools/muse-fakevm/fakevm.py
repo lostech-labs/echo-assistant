@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Adapted from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-# commit 32258a9ad96e25523be1d6b36817df13ce5606a6): the FakeVm class and Pipe
+# commit 295ead1f5c793efd6d635f5ded5f2fdfd4230099): the FakeVm class and Pipe
 # idea of linux/tests/test_link_client.py, the real-WebSocket serving of
 # linux/tests/test_link_transport.py and the response helpers of
 # linux/tests/test_streaming.py.
@@ -45,7 +45,7 @@ import traceback
 import types
 from pathlib import Path
 
-PINNED_COMMIT = "32258a9ad96e25523be1d6b36817df13ce5606a6"
+PINNED_COMMIT = "295ead1f5c793efd6d635f5ded5f2fdfd4230099"
 
 TOKEN = "fakevm-test-token"
 # The client connects with vm_id "vm/1 é" and app_id "hatch-web".
