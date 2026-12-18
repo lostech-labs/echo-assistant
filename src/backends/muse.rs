@@ -45,8 +45,8 @@ use crate::muse::service::{HttpAccount, LinkServe, MuseService, ServiceConfig, S
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
 use crate::muse::voice_call::{
-    AUDIBLE_RMS_THRESHOLD, PlaybackSync, RealtimeEvent, StreamingSincResampler, VOICE_SAMPLE_RATE,
-    VoiceCallConfig, VoiceCallPort, run_realtime_call,
+    AUDIBLE_RMS_THRESHOLD, MAX_PLAYBACK_BYTES, PlaybackSync, RealtimeEvent, SETTLE_DURATION,
+    StreamingSincResampler, VOICE_SAMPLE_RATE, VoiceCallConfig, VoiceCallPort, run_realtime_call,
 };
 use crate::protocol::{SessionState, compute_pcm16_rms};
 use crate::satellite::hardware::{MuteWatcher, RingController};
@@ -614,6 +614,34 @@ impl<T> AbortOnDrop<T> {
     fn take(&mut self) -> Option<JoinHandle<T>> {
         self.0.take()
     }
+
+    /// Wait up to `limit` for the task to finish. A task still running stays
+    /// guarded, so it is aborted when this guard drops, including when the
+    /// wait itself is cancelled.
+    async fn join_within(&mut self, limit: Duration) -> bool {
+        let Some(handle) = self.0.as_mut() else {
+            return true;
+        };
+        if tokio::time::timeout(limit, handle).await.is_ok() {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// How long a realtime call that Muse ended may keep playing its queued reply
+/// (SDK `_drain_playback`): Muse hanging up (`remote_stop`, a `session_control`
+/// stop, as after a goodbye) or its stream ending (`remote_end`) keeps the
+/// final speech, bounded by one full playback queue plus the settle guard so a
+/// stalled sink can't postpone the hangup. Any other end (a local stop, a
+/// timeout, an error) plays nothing more.
+fn hangup_drain(reason: &str) -> Option<Duration> {
+    matches!(reason, "remote_end" | "remote_stop").then(|| {
+        Duration::from_millis(
+            (MAX_PLAYBACK_BYTES as u64 * 1000) / (u64::from(VOICE_SAMPLE_RATE) * 2),
+        ) + SETTLE_DURATION
+    })
 }
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -1683,12 +1711,14 @@ impl MuseBackend {
         }));
 
         let result = run_realtime_call(port, vc_cfg, uplink_rx, rt_ev_tx, stop_rx).await;
-        // On local stop or error, abort the consumer immediately so no stale
-        // audio drains after teardown. On clean remote end, allow a short drain.
-        if matches!(&result, Ok(summary) if summary.reason == "remote_end" || summary.reason == "end_call_stop")
-            && let Some(handle) = consumer.take()
+        // When Muse ended the call, let its queued reply finish (bounded); on a
+        // local stop, timeout or error, abort the consumer at once so no stale
+        // audio plays after teardown.
+        if let Ok(summary) = &result
+            && let Some(limit) = hangup_drain(&summary.reason)
+            && !consumer.join_within(limit).await
         {
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            debug!("realtime reply still playing at hangup; cut after the drain limit");
         }
         drop(consumer);
 
@@ -3038,6 +3068,55 @@ mod tests {
         ));
         assert_eq!(port.tts_requested.lock().unwrap().as_slice(), ["r1"]);
         backend.shutdown().await;
+    }
+
+    #[test]
+    fn only_a_call_muse_ended_keeps_its_queued_reply() {
+        // Muse's own goodbye (`remote_stop`) and a stream end keep the final
+        // speech for one full queue plus the settle guard; nothing else does.
+        let full = Duration::from_millis(5_000) + SETTLE_DURATION;
+        assert_eq!(hangup_drain("remote_stop"), Some(full));
+        assert_eq!(hangup_drain("remote_end"), Some(full));
+        for reason in [
+            "local_stop",
+            "idle_timeout",
+            "overall_timeout",
+            "consumer_closed",
+        ] {
+            assert_eq!(hangup_drain(reason), None, "{reason}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_runs_out_aborts_the_task_instead_of_detaching_it() {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        let mut guard = AbortOnDrop::new(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let _ = tx.send(()).await;
+        }));
+        assert!(!guard.join_within(Duration::from_secs(1)).await);
+        drop(guard);
+        // Aborted: it never gets to send, and its sender is gone.
+        assert_eq!(rx.recv().await, None);
+
+        let mut quick = AbortOnDrop::new(tokio::spawn(async {}));
+        assert!(quick.join_within(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_drain_still_aborts_the_task() {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        let waiter = tokio::spawn(async move {
+            let mut guard = AbortOnDrop::new(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = tx.send(()).await;
+            }));
+            guard.join_within(Duration::from_secs(30)).await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        waiter.abort(); // a new call starting aborts the old session task
+        let _ = waiter.await;
+        assert_eq!(rx.recv().await, None);
     }
 
     #[tokio::test(start_paused = true)]
